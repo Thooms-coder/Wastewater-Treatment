@@ -69,9 +69,35 @@ def _safe_name(name):
 def _cfg():
     try:
         gh = st.secrets.get("github", {})
-        return gh.get("token"), gh.get("repo"), gh.get("branch", "main"), st.secrets.get("upload_password")
+        # Strip in case the secret was pasted with surrounding whitespace/newline.
+        token = (gh.get("token") or "").strip() or None
+        repo = (gh.get("repo") or "").strip() or None
+        branch = (gh.get("branch") or "main").strip() or "main"
+        return token, repo, branch, st.secrets.get("upload_password")
     except Exception:  # no secrets file configured at all
         return None, None, "main", None
+
+
+def _github_error(resp):
+    """Translate a failed GitHub API response into an actionable message."""
+    if resp.status_code == 401:
+        return (
+            "GitHub rejected the token (401 Unauthorized) — the personal access "
+            "token is expired or invalid. Regenerate it (fine-grained token with "
+            "Contents: Read and write on this repo), then update the app's "
+            "`github.token` secret in Streamlit → Settings → Secrets."
+        )
+    if resp.status_code == 403:
+        return (
+            "GitHub denied the request (403). The token is missing Contents "
+            "write permission on this repo, or a rate limit was hit."
+        )
+    if resp.status_code == 404:
+        return (
+            "GitHub returned 404 — check the `github.repo` secret and that the "
+            "token has access to it."
+        )
+    return f"GitHub error {resp.status_code}: {resp.text[:200]}"
 
 
 def _commit_file(token, repo, branch, path, content_bytes, message):
@@ -79,7 +105,13 @@ def _commit_file(token, repo, branch, path, content_bytes, message):
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
     # Overwriting an existing path requires its current blob sha.
     existing = requests.get(url, headers=headers, params={"ref": branch}, timeout=30)
-    sha = existing.json().get("sha") if existing.status_code == 200 else None
+    if existing.status_code == 200:
+        sha = existing.json().get("sha")
+    elif existing.status_code == 404:
+        sha = None  # new file
+    else:
+        raise RuntimeError(_github_error(existing))
+
     payload = {
         "message": message,
         "content": base64.b64encode(content_bytes).decode(),
@@ -88,7 +120,8 @@ def _commit_file(token, repo, branch, path, content_bytes, message):
     if sha:
         payload["sha"] = sha
     resp = requests.put(url, headers=headers, json=payload, timeout=120)
-    resp.raise_for_status()
+    if not resp.ok:
+        raise RuntimeError(_github_error(resp))
 
 
 def render_upload_page(ctx=None):
@@ -160,4 +193,10 @@ if __name__ == "__main__":
     assert _validate("NH3-1.csv", gas_ok) is None
     assert _validate("NH3-1.csv", b"garbage,no,header\n1,2,3\n") == "no 'Time Stamp' header found"
     assert _validate("random-notes.csv", b"anything") is None          # unknown type -> allowed
+
+    class _Resp:
+        def __init__(self, code): self.status_code = code; self.text = ""
+    assert "401" in _github_error(_Resp(401)) and "token" in _github_error(_Resp(401)).lower()
+    assert "403" in _github_error(_Resp(403))
+    assert "404" in _github_error(_Resp(404))
     print("ok")
